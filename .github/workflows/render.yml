@@ -48,7 +48,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
-      source_sha: ${{ steps.source.outputs.sha }}
       frame_count: ${{ steps.params.outputs.frame_count }}
       last_frame: ${{ steps.params.outputs.last_frame }}
     steps:
