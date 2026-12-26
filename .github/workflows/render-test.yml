@@ -1,0 +1,114 @@
+name: render-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      composition:
+        default: Tes15
+        type: string
+      source_ref:
+        description: SHA commit penuh FlatWorld Studio (40 karakter)
+        required: true
+        type: string
+      duration_seconds:
+        default: '15'
+        type: string
+      scale:
+        default: '1'
+        type: string
+      start_frame:
+        default: '0'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COMPOSITION: ${{ inputs.composition }}
+      SOURCE_REF: ${{ inputs.source_ref }}
+      DURATION: ${{ inputs.duration_seconds }}
+      SCALE: ${{ inputs.scale }}
+      START: ${{ inputs.start_frame }}
+    steps:
+      - name: Validasi input
+        run: |
+          [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$COMPOSITION" =~ ^[A-Za-z][A-Za-z0-9_-]{0,59}$ ]]
+          [[ "$DURATION" =~ ^([5-9]|[12][0-9]|30)$ ]]
+          [[ "$SCALE" =~ ^(1|0\.[1-9][0-9]?)$ ]]
+          [[ "$START" =~ ^[0-9]{1,6}$ ]]
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: muhammadnasrullah175z/flatworld-studio
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.FLATWORLD_SOURCE_READ_TOKEN }}
+          persist-credentials: false
+          path: src-repo
+
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: 20
+
+      - name: Pasang paket dan ffmpeg
+        working-directory: src-repo
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg >/dev/null
+          npm install --no-audit --no-fund
+          npx remotion browser ensure
+
+      - name: Typecheck (log tidak dipublikasikan)
+        working-directory: src-repo
+        run: |
+          if npx tsc -b >/tmp/tsc.log 2>&1; then echo lulus >/tmp/tsc.status; else echo gagal >/tmp/tsc.status; fi
+
+      - name: Render MP4
+        working-directory: src-repo
+        run: |
+          mkdir -p ../out/video ../out/qc
+          END=$((START + DURATION * 30 - 1))
+          if ! npx remotion render src/remotion/index.ts "$COMPOSITION" ../out/video/tes.mp4 \
+            --frames="$START-$END" --scale="$SCALE" --gl=swangle --codec=h264 --crf=18 --concurrency=2 >/tmp/render.log 2>&1; then
+            tail -n 30 /tmp/render.log
+            exit 1
+          fi
+
+      - name: QC, contact sheet, dan cuplikan frame
+        run: |
+          V=out/video/tes.mp4
+          ffprobe -v error -count_frames -show_streams -show_format -of json "$V" > /tmp/probe.json
+          ffmpeg -hide_banner -i "$V" -vf "blackdetect=d=0.1:pix_th=0.10,freezedetect=n=0.001:d=1" -an -f null - 2>/tmp/detect.log
+          BLACK=$(grep -c 'black_start' /tmp/detect.log || true)
+          FREEZE=$(grep -c 'freeze_start' /tmp/detect.log || true)
+          jq -n --slurpfile p /tmp/probe.json --arg tsc "$(cat /tmp/tsc.status)" --arg sha "$SOURCE_REF" \
+            --argjson black "$BLACK" --argjson freeze "$FREEZE" --argjson dur "$DURATION" '
+            ($p[0].streams[] | select(.codec_type=="video")) as $v |
+            {source_sha:$sha, typecheck:$tsc, codec:$v.codec_name, width:$v.width, height:$v.height,
+             fps:$v.r_frame_rate, frames:($v.nb_read_frames|tonumber), duration:($p[0].format.duration|tonumber),
+             black_segments:$black, frozen_segments:$freeze,
+             audio:([$p[0].streams[] | select(.codec_type=="audio")] | length),
+             note:"Adegan ini tanpa audio yang dirancang"}
+            | .passed = (.codec=="h264" and .frames==($dur*30) and .fps=="30/1" and .black_segments==0 and .frozen_segments==0)' > out/qc/qc.json
+          ffmpeg -v error -i "$V" -vf "select='not(mod(n\,30))',scale=270:-1,tile=5x3" -frames:v 1 out/qc/contact-sheet.png
+          for n in 30 120 210 270 340 420; do
+            ffmpeg -v error -i "$V" -vf "select='eq(n\,$n)',scale=540:-1" -frames:v 1 "out/qc/frame-$n.png" || true
+          done
+          cp src-repo/package-lock.json out/qc/package-lock.json
+          cat out/qc/qc.json
+
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: video-run
+          path: out/video
+          retention-days: 7
+
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: qc-run
+          path: out/qc
+          retention-days: 7
