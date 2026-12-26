@@ -1,0 +1,216 @@
+name: FlatWorld Render
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "preflight | still | test"
+        required: true
+        default: test
+        type: choice
+        options: [preflight, still, test]
+      source_ref:
+        description: "Exact branch, tag, or commit in private flatworld-studio"
+        required: true
+        default: fix/technical-stabilization
+        type: string
+      composition:
+        description: "Remotion composition ID"
+        required: true
+        default: FarmDemo
+        type: string
+      duration_seconds:
+        description: "TEST duration (5, 15, or 30 seconds)"
+        required: false
+        default: "15"
+        type: choice
+        options: ["5", "15", "30"]
+      frames:
+        description: "STILL mode: comma-separated zero-based frames"
+        required: false
+        default: "0,120,240"
+        type: string
+      scale:
+        description: "STILL mode scale (1 = native composition dimensions)"
+        required: false
+        default: "1"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: flatworld-render-${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+      frame_count: ${{ steps.params.outputs.frame_count }}
+      last_frame: ${{ steps.params.outputs.last_frame }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: muhammadnasrullah175z/flatworld-studio
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.FLATWORLD_SOURCE_READ_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - name: Validate source, lockfile and inputs
+        id: params
+        working-directory: source
+        env:
+          MODE: ${{ inputs.mode }}
+          DURATION: ${{ inputs.duration_seconds }}
+          FRAMES: ${{ inputs.frames }}
+          SCALE: ${{ inputs.scale }}
+        run: |
+          set -euo pipefail
+          test -f package.json
+          test -f src/remotion/index.ts
+          test -f src/remotion/Root.tsx
+          test -f remotion.config.ts
+          test -f package-lock.json || { echo "::error::package-lock.json belum tersedia pada source ref. npm ci diblokir."; exit 1; }
+          if [ "$MODE" = "test" ]; then
+            [[ "$DURATION" == "5" || "$DURATION" == "15" || "$DURATION" == "30" ]]
+            n=$((DURATION * 30))
+            echo "frame_count=$n" >> "$GITHUB_OUTPUT"
+            echo "last_frame=$((n - 1))" >> "$GITHUB_OUTPUT"
+          elif [ "$MODE" = "still" ]; then
+            [[ "$FRAMES" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "::error::frames harus berupa angka dipisahkan koma."; exit 1; }
+            awk -v s="$SCALE" 'BEGIN { exit !(s > 0 && s <= 2) }'
+          fi
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: source/package-lock.json
+
+      - name: Install exact dependencies
+        working-directory: source
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck, tests, build and composition discovery
+        if: inputs.mode == 'preflight'
+        working-directory: source
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+          npm run remotion:compositions
+
+      - name: Discover composition
+        if: inputs.mode != 'preflight'
+        working-directory: source
+        env:
+          COMP: ${{ inputs.composition }}
+        run: |
+          npm run remotion:compositions | tee /tmp/compositions.txt
+          grep -F "$COMP" /tmp/compositions.txt
+
+      - name: Ensure Chromium
+        if: inputs.mode != 'preflight'
+        working-directory: source
+        run: npx remotion browser ensure
+
+      - name: Preflight summary
+        if: inputs.mode == 'preflight'
+        run: |
+          {
+            echo "## FlatWorld preflight PASS"
+            echo "- Source ref: ${{ inputs.source_ref }}"
+            echo "- Source SHA: ${{ steps.params.outputs.source_sha }}"
+            echo "- npm ci, typecheck, tests, build and Remotion composition discovery passed."
+            echo "- No video render was started."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Render TEST MP4 (5–30 seconds)
+        if: inputs.mode == 'test'
+        working-directory: source
+        env:
+          COMP: ${{ inputs.composition }}
+          LAST_FRAME: ${{ steps.params.outputs.last_frame }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          npx remotion render src/remotion/index.ts "$COMP" out/flatworld-test.mp4 \
+            --frames="0-$LAST_FRAME" --fps=30 --width=1080 --height=1920 \
+            --codec=h264 --crf=18 --pixel-format=yuv420p --gl=swangle --concurrency=2
+          test -s out/flatworld-test.mp4
+
+      - name: Render selected STILL frames
+        if: inputs.mode == 'still'
+        working-directory: source
+        env:
+          COMP: ${{ inputs.composition }}
+          FRAMES: ${{ inputs.frames }}
+          SCALE: ${{ inputs.scale }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/stills
+          IFS=',' read -ra frame_list <<< "$FRAMES"
+          for frame in "${frame_list[@]}"; do
+            npx remotion still src/remotion/index.ts "$COMP" "out/stills/frame-$frame.png" \
+              --frame="$frame" --scale="$SCALE" --gl=swangle
+          done
+
+      - name: Verify MP4 metadata and frame count
+        if: inputs.mode == 'test'
+        working-directory: source
+        env:
+          DURATION: ${{ inputs.duration_seconds }}
+          FRAME_COUNT: ${{ steps.params.outputs.frame_count }}
+        run: |
+          set -euo pipefail
+          ffprobe -v error -select_streams v:0 \
+            -show_entries stream=codec_name,width,height,r_frame_rate,nb_frames \
+            -show_entries format=duration,size -of json out/flatworld-test.mp4 > out/ffprobe.json
+          python3 - <<'PY'
+          import json, os
+          d=json.load(open("out/ffprobe.json")); v=d["streams"][0]; f=d["format"]
+          assert v["codec_name"] == "h264", v
+          assert (v["width"],v["height"]) == (1080,1920), v
+          assert v["r_frame_rate"] == "30/1", v
+          assert int(v["nb_frames"]) == int(os.environ["FRAME_COUNT"]), v
+          assert abs(float(f["duration"])-int(os.environ["DURATION"])) <= 0.08, f
+          print("MP4 QC PASS", v, f)
+          PY
+          sha256sum out/flatworld-test.mp4 > out/SHA256SUMS
+          {
+            echo "## FlatWorld TEST QC PASS"
+            echo "- Duration: ${{ inputs.duration_seconds }} seconds"
+            echo "- Resolution: 1080×1920"
+            echo "- FPS: 30"
+            echo "- Codec: H.264"
+            echo "- Source SHA: ${{ steps.params.outputs.source_sha }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload MP4 and QC report
+        if: inputs.mode == 'test'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flatworld-test-${{ inputs.duration_seconds }}s-${{ github.run_number }}
+          path: |
+            source/out/flatworld-test.mp4
+            source/out/ffprobe.json
+            source/out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload still images
+        if: inputs.mode == 'still'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flatworld-stills-${{ github.run_number }}
+          path: source/out/stills/*.png
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
